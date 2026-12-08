@@ -1693,7 +1693,7 @@ void s2HblH264Start(Service* hen) {
     mutexUnlock(&g_usb_ctrl_lock);
 
     atomic_store(&g_hbl_running, true);
-    if (R_SUCCEEDED(threadCreate(&g_hbl_thr, hbl_h264_thread_main, NULL, NULL, 0x10000, 0x2c, -2))) {
+    if (R_SUCCEEDED(threadCreate(&g_hbl_thr, hbl_h264_thread_main, NULL, NULL, 0x10000, 0x30, -2))) {
         if (R_SUCCEEDED(threadStart(&g_hbl_thr))) {
             g_hbl_thr_started = true;
             return;
