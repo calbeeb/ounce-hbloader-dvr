@@ -108,6 +108,7 @@ static const char*            g_nro_source_tag = "GSVT_11";
 static u64                    g_nro_load_tick = 0;
 static atomic_bool            g_session_abort = false;
 static atomic_bool            g_session_in_progress = false;
+static atomic_uint            g_nro_gen = 0u;
 
 static void hbl_write_log(const char* stage, const char* src, Result rc, u32 ipc_res) {
     if (g_fs_root_h == INVALID_HANDLE) return;
@@ -278,8 +279,6 @@ static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t*
         if (last_active_tick_io && suspend_gap_ticks != 0ULL &&
             (t_before_7e < *last_active_tick_io || (t_before_7e - *last_active_tick_io) >= suspend_gap_ticks)) {
             if (out_suspended) *out_suspended = true;
-            *out_fatal = true;
-            if (out_stage) *out_stage = "SUSPENDED";
             break;
         }
         size_t cur_cap = *enc_out_cap_io;
@@ -335,8 +334,6 @@ static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t*
         if (last_active_tick_io && suspend_gap_ticks != 0ULL &&
             (t_after_7e < *last_active_tick_io || (t_after_7e - *last_active_tick_io) >= suspend_gap_ticks)) {
             if (out_suspended) *out_suspended = true;
-            *out_fatal = true;
-            if (out_stage) *out_stage = "SUSPENDED";
             break;
         }
 
@@ -371,6 +368,29 @@ static bool drain_and_relay_h264(void* tls, Handle enc_svc, u8* out_buf, size_t*
             break;
     }
     return drained_any;
+}
+
+static bool discard_stale_h264(void* tls, Handle enc_svc, u8* out_buf, size_t* enc_out_cap_io) {
+    for (int p = 0; p < 16; p++) {
+        if (!atomic_load(&g_hbl_running) || atomic_load(&g_session_abort)) return false;
+        size_t cur_cap = *enc_out_cap_io;
+        PocEncoderOutputMeta ometa = {0};
+        poc_pack_enc_read_output(tls, out_buf, cur_cap);
+        Result grc = svcSendSyncRequest(enc_svc);
+        if (R_FAILED(grc)) return false;
+        u32 gres = poc_parse_enc_read_output(tls, &ometa);
+        if (gres == S2_ENC_RESULT_EAGAIN) return true;
+        if (gres == S2_ENC_RESULT_OUT_TOO_SMALL) {
+            if (cur_cap < S2_HBL_OUT_STAGE_CAP) {
+                *enc_out_cap_io = S2_HBL_OUT_STAGE_CAP;
+                continue;
+            }
+            return false;
+        }
+        if (gres != 0u) return false;
+        if (ometa.remaining_count == 0ULL) return true;
+    }
+    return true;
 }
 
 static void read_nro_borrowed_gsv_sync(Handle* out_sync) {
@@ -881,7 +901,72 @@ typedef enum {
     HBL_SESS_CLEAN        = 1,
     HBL_SESS_RES_MISMATCH = 2,
     HBL_SESS_SUSPENDED    = 3,
+    HBL_SESS_NRO_EXITED   = 4,
+    HBL_SESS_RETRY        = 5,
 } HblSessionExit;
+
+static bool recover_from_suspend_in_place(void* tls, bool gsv1_borrowed, Handle gsv1_user,
+                                          Handle enc_svc, u8* out_buf, size_t* enc_out_cap_io,
+                                          u32* active_bitrate_io, u32* cur_enc_bitrate_io,
+                                          u32* last_seq_io, u64* last_active_tick_io,
+                                          bool* out_clean_disconnect, bool* out_nro_exited,
+                                          const char** out_stage) {
+    /* 1. Silently discard all stale pre-HOME packets from 0081 (ZERO SUBMIT_H264 calls). */
+    if (!discard_stale_h264(tls, enc_svc, out_buf, enc_out_cap_io)) {
+        if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+            *out_nro_exited = true;
+            *out_stage = "GSV1_DEAD";
+        } else {
+            *out_stage = "SUSP_DRAIN";
+        }
+        return false;
+    }
+    /* 2. 160 ms settle (16 x 10 ms) checking abort/focus/handle so closing apps never flash or pull NV12. */
+    for (int i = 0; i < 16; i++) {
+        if (!atomic_load(&g_hbl_running) || atomic_load(&g_session_abort)) {
+            *out_stage = "SUSP_ABORT";
+            return false;
+        }
+        if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+            *out_nro_exited = true;
+            *out_stage = "GSV1_DEAD";
+            return false;
+        }
+        svcSleepThread(10000000ULL);
+    }
+    /* 3. Discard any residual pre-HOME packet completed during settle. */
+    if (!discard_stale_h264(tls, enc_svc, out_buf, enc_out_cap_io)) {
+        if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+            *out_nro_exited = true;
+            *out_stage = "GSV1_DEAD";
+        } else {
+            *out_stage = "SUSP_DRAIN2";
+        }
+        return false;
+    }
+    /* 4. Confirm viewer is still connected. */
+    u32 active = 0u;
+    if (R_FAILED(relay_poll_viewer(&active)) || active == 0u) {
+        *out_clean_disconnect = true;
+        *out_stage = "VIEWER_DISC";
+        return false;
+    }
+    /* 5. Sync any bitrate change made while suspended and force immediate IDR (CSD prepended on IDR). */
+    S2RelayConfigOut cfg;
+    if (R_SUCCEEDED(relay_get_config(&cfg)) &&
+        cfg.bitrate_bps >= 2000000u && cfg.bitrate_bps <= 100000000u) {
+        *active_bitrate_io = cfg.bitrate_bps;
+    }
+    u32 desired_bitrate = *active_bitrate_io;
+    if (hbl_set_dynamic_bitrate_7f(tls, enc_svc, desired_bitrate, true) != 0u) {
+        *out_stage = "SUSP_7F";
+        return false;
+    }
+    *cur_enc_bitrate_io  = desired_bitrate;
+    *last_seq_io         = 0u; /* Bypasses WAIT_SLOT stale_wake and refreshes g_tmem_lease_tick */
+    *last_active_tick_io = armGetSystemTick();
+    return true;
+}
 
 static HblSessionExit stream_hbl_h264_session(void) {
     void* tls = armGetTls();
@@ -892,6 +977,9 @@ static HblSessionExit stream_hbl_h264_session(void) {
     bool clean_disconnect = false;
     bool res_mismatch = false;
     bool suspended = false;
+    bool nro_exited = false;
+    bool fast_retry = false;
+    u32  frames_submitted = 0u;
 
     /* 0081 (pool=1, borrowed or GSVT_11) for Hardware NVENC H.264;
      * 003a owns 32 MiB work + 10 MiB 3-slot NV12 TransferMemory via ACQUIRE_TMEM/WAIT_SLOT (0 B dynamic hbl heap). */
@@ -917,11 +1005,11 @@ static HblSessionExit stream_hbl_h264_session(void) {
     if (has_gsv_ptr && borrowed_gsv1 == INVALID_HANDLE) {
         /* Give a freshly started Switch 2 NRO up to 10s to finish gsvInitialize() + _gsvBootstrapRoot.
          * Never fall back to GSVT_11 when has_gsv_ptr is true, or we steal 0081's 1-slot pool. */
-        for (int w = 0; w < 200 && atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort); w++) {
-            svcSleepThread(50000000ULL);
+        for (int w = 0; w < 1000 && atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort); w++) {
+            svcSleepThread(10000000ULL);
             read_nro_borrowed_gsv1(&borrowed_gsv1, &handle_src, &has_gsv_ptr);
             if (!has_gsv_ptr || borrowed_gsv1 != INVALID_HANDLE) break;
-            if (((w + 1) % 10) == 0) {
+            if (((w + 1) % 50) == 0) {
                 u32 active = 0u;
                 if (R_FAILED(relay_poll_viewer(&active)) || active == 0u) {
                     fail_stage = "VIEWER_DISC";
@@ -1021,13 +1109,13 @@ static HblSessionExit stream_hbl_h264_session(void) {
     }
 
     /* --- 2. Hardware NVENC H.264 VideoEncoder on 0081 (borrowed g_gsvSrv or GSVT_11 fallback) --- */
-    hbl_write_log("PRE_ENC_3FA", handle_src, 0, 0);
     {
         int max_3fa_tries = gsv1_borrowed ? 10 : 1;
         for (int attempt = 0; attempt < max_3fa_tries; attempt++) {
             if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
                 rc = KERNELRESULT(InvalidHandle);
-                fail_stage = "ENC_3FA";
+                fail_stage = "GSV1_DEAD";
+                nro_exited = true;
                 goto cleanup;
             }
             rc = tipc_call_0_move(gsv1_user, 0x3fa, &enc_creator);
@@ -1060,7 +1148,6 @@ static HblSessionExit stream_hbl_h264_session(void) {
         goto cleanup;
     }
 
-    hbl_write_log("PRE_ENC_74", handle_src, 0, tmem_info.work_size >> 20);
     poc_pack_enc_attach_tmem(tls, tmem_work, (size_t)tmem_info.work_size, 0u);
     rc = svcSendSyncRequest(enc_svc);
     ipc_res = R_SUCCEEDED(rc) ? poc_parse_result(tls) : 1;
@@ -1092,7 +1179,6 @@ static HblSessionExit stream_hbl_h264_session(void) {
     ecfg.low_buffer      = 1u;
     /* 0081:0xbcdd0 param_2[0xe] (+0x38) = VirtualBufferSize in bits; cap <= 8 Mbits (1 MB) */
     ecfg.max_bitrate     = (int32_t)hbl_calc_vbv_bits(active_bitrate);
-    hbl_write_log("PRE_ENC_75", handle_src, 0, tmem_info.work_size >> 20);
     poc_pack_enc_configure(tls, kMimeAvc, 10u, &ecfg);
     rc = svcSendSyncRequest(enc_svc);
     ipc_res = R_SUCCEEDED(rc) ? poc_parse_result(tls) : 1;
@@ -1104,11 +1190,11 @@ static HblSessionExit stream_hbl_h264_session(void) {
     enc_started = true;
 
     /* 3-slot NV12 Pitch-Linear EncodeImagePool on 0081 backed by 003a-owned tmem_pool1 */
-    if (!is_gsv1_handle_live(gsv1_borrowed, gsv1_user)) { rc = KERNELRESULT(InvalidHandle); fail_stage = "ENC_453"; goto cleanup; }
+    if (!is_gsv1_handle_live(gsv1_borrowed, gsv1_user)) { rc = KERNELRESULT(InvalidHandle); fail_stage = "GSV1_DEAD"; nro_exited = true; goto cleanup; }
     if (R_FAILED(rc = gsv1_get_pool_size_453(gsv1_user, S2_HBL_CAP_W, S2_HBL_CAP_H, tmem_info.num_slots, &pool1_sz)) ||
         pool1_sz == 0 || pool1_sz > (u64)tmem_info.pool_size) { fail_stage = "ENC_453"; goto cleanup; }
 
-    if (!is_gsv1_handle_live(gsv1_borrowed, gsv1_user)) { rc = KERNELRESULT(InvalidHandle); fail_stage = "MP_ENC"; goto cleanup; }
+    if (!is_gsv1_handle_live(gsv1_borrowed, gsv1_user)) { rc = KERNELRESULT(InvalidHandle); fail_stage = "GSV1_DEAD"; nro_exited = true; goto cleanup; }
     poc_pack_alloc_mempool(tls, 3u, (size_t)tmem_info.pool_size);
     rc = svcSendSyncRequest(gsv1_user);
     ipc_res = R_SUCCEEDED(rc) ? poc_parse_u32_reply(tls, &mp_enc) : 1;
@@ -1137,7 +1223,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
     u32 busy_streak = 0u;
     u64 session_start_tick = armGetSystemTick();
     u64 last_active_tick = session_start_tick;
-    const u64 suspend_gap_ticks = armNsToTicks(750000000ULL); /* 750 ms (HOME/X->Close suspend guard) */
+    const u64 suspend_gap_ticks = armNsToTicks(500000000ULL); /* 500 ms (HOME/X->Close in-place suspend guard) */
     bool use_live_cfg = true;
     u32 cur_enc_bitrate = active_bitrate;
     bool bitrate_scaled_high_fps = false;
@@ -1148,17 +1234,32 @@ static HblSessionExit stream_hbl_h264_session(void) {
     hbl_write_log("STREAM_RUNNING", handle_src, 0, req_out_size);
     while (atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort)) {
         if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+            rc = KERNELRESULT(InvalidHandle);
             fail_stage = "GSV1_DEAD";
+            nro_exited = true;
             break;
         }
         {
             u64 now_tick = armGetSystemTick();
             if (now_tick < last_active_tick || (now_tick - last_active_tick) >= suspend_gap_ticks) {
                 suspended = true;
-                fail_stage = "SUSPENDED";
-                break;
+            } else {
+                last_active_tick = now_tick;
             }
-            last_active_tick = now_tick;
+        }
+        if (suspended) {
+            if (recover_from_suspend_in_place(tls, gsv1_borrowed, gsv1_user, enc_svc, out_buf, &enc_out_cap,
+                                              &active_bitrate, &cur_enc_bitrate, &last_seq, &last_active_tick,
+                                              &clean_disconnect, &nro_exited, &fail_stage)) {
+                suspended = false;
+                busy_streak = 0u;
+                bitrate_scaled_high_fps = false;
+                fps_win_frames = 0u;
+                fps_win_start_tick = last_active_tick;
+                continue;
+            }
+            fast_retry = true;
+            break;
         }
 
         /* Drain completed H.264 packets BEFORE WAIT_SLOT so NVENC frees input slots first */
@@ -1167,6 +1268,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                              &last_active_tick, suspend_gap_ticks, &suspended,
                              &pre_wait_fatal, &fail_stage, &rc, &ipc_res);
         if (pre_wait_fatal) break;
+        if (suspended) continue;
 
         u32 enc_slot = slot_idx % tmem_info.num_slots;
         if (enc_slot < S2_HBL_MAX_SLOTS) {
@@ -1184,14 +1286,24 @@ static HblSessionExit stream_hbl_h264_session(void) {
             prc = relay_wait_slot(last_seq, enc_slot, &reply);
         }
         if (R_FAILED(prc)) {
-            rc = prc;
             u64 fail_tick = armGetSystemTick();
-            if (fail_tick < last_active_tick || (fail_tick - last_active_tick) >= suspend_gap_ticks) {
+            if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized) &&
+                (fail_tick < last_active_tick || (fail_tick - last_active_tick) >= suspend_gap_ticks)) {
                 suspended = true;
-                fail_stage = "SUSPENDED";
-            } else if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
-                fail_stage = "VIEWER_DISC";
-                clean_disconnect = true;
+                continue;
+            }
+            rc = prc;
+            if (prc == MAKERESULT(Module_Libnx, LibnxError_NotInitialized)) {
+                u32 active = 0u;
+                if (R_FAILED(relay_poll_viewer(&active)) || active == 0u) {
+                    fail_stage = "VIEWER_DISC";
+                    clean_disconnect = true;
+                } else {
+                    fail_stage = "WAIT_SLOT_NI";
+                    fast_retry = true;
+                }
+            } else {
+                fail_stage = "WAIT_SLOT_ERR";
             }
             break;
         }
@@ -1199,8 +1311,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
             u64 now_tick = armGetSystemTick();
             if (now_tick < last_active_tick || (now_tick - last_active_tick) >= suspend_gap_ticks) {
                 suspended = true;
-                fail_stage = "SUSPENDED";
-                break;
+                continue;
             }
             last_active_tick = now_tick;
         }
@@ -1236,7 +1347,9 @@ static HblSessionExit stream_hbl_h264_session(void) {
         if (reply.bytes == 0u) {
             if (!atomic_load(&g_hbl_running) || atomic_load(&g_session_abort)) break;
             if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+                rc = KERNELRESULT(InvalidHandle);
                 fail_stage = "GSV1_DEAD";
+                nro_exited = true;
                 break;
             }
             bool idle_fatal = false;
@@ -1244,6 +1357,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                                  &last_active_tick, suspend_gap_ticks, &suspended,
                                  &idle_fatal, &fail_stage, &rc, &ipc_res);
             if (idle_fatal) break;
+            if (suspended) continue;
             svcSleepThread(5000000ULL);
             continue;
         }
@@ -1254,6 +1368,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                              &last_active_tick, suspend_gap_ticks, &suspended,
                              &pre_fatal, &fail_stage, &rc, &ipc_res);
         if (pre_fatal) break;
+        if (suspended) continue;
 
         u64 pts_ns = armTicksToNs(armGetSystemTick() - session_start_tick);
         bool submitted = false;
@@ -1261,6 +1376,8 @@ static HblSessionExit stream_hbl_h264_session(void) {
         for (int tries = 0; tries < 20 && atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort); tries++) {
             if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
                 rc = KERNELRESULT(InvalidHandle);
+                fail_stage = "GSV1_DEAD";
+                nro_exited = true;
                 fatal_enc = true;
                 break;
             }
@@ -1272,6 +1389,12 @@ static HblSessionExit stream_hbl_h264_session(void) {
             Result src = svcSendSyncRequest(enc_svc);
             if (R_FAILED(src)) {
                 rc = src;
+                if (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+                    fail_stage = "GSV1_DEAD";
+                    nro_exited = true;
+                } else {
+                    fail_stage = "ENC_7D_SVC";
+                }
                 fatal_enc = true;
                 break;
             }
@@ -1282,6 +1405,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                     slot_reuse[enc_slot] = reuse_fence;
                 }
                 submitted = true;
+                frames_submitted++;
                 break;
             }
             if (sres == S2_ENC_RESULT_BUSY) {
@@ -1293,6 +1417,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                     fatal_enc = true;
                     break;
                 }
+                if (suspended) break;
                 if (!got) {
                     if (enc_ev != INVALID_HANDLE) {
                         if (R_SUCCEEDED(svcWaitSynchronizationSingle(enc_ev, 5000000ULL))) {
@@ -1305,16 +1430,17 @@ static HblSessionExit stream_hbl_h264_session(void) {
                 continue;
             }
             ipc_res = sres;
+            fail_stage = "ENC_7D_IPC";
             fatal_enc = true;
             break;
         }
         if (fatal_enc) break;
+        if (suspended) continue;
         {
             u64 now_tick = armGetSystemTick();
             if (now_tick < last_active_tick || (now_tick - last_active_tick) >= suspend_gap_ticks) {
                 suspended = true;
-                fail_stage = "SUSPENDED";
-                break;
+                continue;
             }
             last_active_tick = now_tick;
         }
@@ -1370,6 +1496,7 @@ static HblSessionExit stream_hbl_h264_session(void) {
                              &last_active_tick, suspend_gap_ticks, &suspended,
                              &drain_fatal, &fail_stage, &rc, &ipc_res);
         if (drain_fatal) break;
+        if (suspended) continue;
         last_active_tick = armGetSystemTick();
     }
 
@@ -1411,10 +1538,27 @@ cleanup:
         relay_release_tmem();
     }
 
+    if (!nro_exited && gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+        nro_exited = true;
+        fail_stage = "GSV1_DEAD";
+    }
+    if (!clean_disconnect && !nro_exited && strcmp(fail_stage, "DRAIN_RELAY") == 0) {
+        u32 active = 0u;
+        if (rc == MAKERESULT(Module_Libnx, LibnxError_IoError) ||
+            R_FAILED(relay_poll_viewer(&active)) || active == 0u) {
+            clean_disconnect = true;
+        } else {
+            fast_retry = true;
+        }
+    }
+
     hbl_write_log(fail_stage, handle_src, rc, ipc_res);
-    if (suspended) return HBL_SESS_SUSPENDED;
+    if (nro_exited) return HBL_SESS_NRO_EXITED;
+    if (clean_disconnect) return HBL_SESS_CLEAN;
     if (res_mismatch) return HBL_SESS_RES_MISMATCH;
-    return clean_disconnect ? HBL_SESS_CLEAN : HBL_SESS_ERR;
+    if (suspended) return HBL_SESS_SUSPENDED;
+    if (fast_retry || frames_submitted > 0u) return HBL_SESS_RETRY;
+    return HBL_SESS_ERR;
 }
 
 static void hbl_h264_thread_main(void* arg) {
@@ -1443,26 +1587,34 @@ static void hbl_h264_thread_main(void* arg) {
             mutexLock(&g_nro_lock);
             if (!g_nro_active || atomic_load(&g_session_abort)) {
                 mutexUnlock(&g_nro_lock);
-                svcSleepThread(50000000ULL);
+                svcSleepThread(10000000ULL);
                 continue;
             }
+            unsigned int start_gen = atomic_load(&g_nro_gen);
             atomic_store(&g_session_in_progress, true);
             mutexUnlock(&g_nro_lock);
 
             HblSessionExit exit_kind = stream_hbl_h264_session();
             atomic_store(&g_session_in_progress, false);
 
-            /* Post-suspend settle (200 ms); 720p/res mismatch (1 s); error (5 s) */
-            if (!atomic_load(&g_session_abort)) {
-                if (exit_kind == HBL_SESS_SUSPENDED) {
-                    for (int i = 0; i < 20 && atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort); i++) {
-                        svcSleepThread(10000000ULL);
-                    }
-                } else if (exit_kind != HBL_SESS_CLEAN) {
-                    int slices = (exit_kind == HBL_SESS_RES_MISMATCH) ? 10 : 50;
-                    for (int i = 0; i < slices && atomic_load(&g_hbl_running) && !atomic_load(&g_session_abort); i++) {
-                        svcSleepThread(100000000ULL);
-                    }
+            /* Monotonic g_nro_gen + 10 ms slices prevent NotifyNroExiting+NotifyNroLoaded from being missed!
+             * Reserve 5 s backoff strictly for 0-frame init errors; NRO exit / transient relay errors wake fast. */
+            if (atomic_load(&g_nro_gen) == start_gen && !atomic_load(&g_session_abort)) {
+                int slices_10ms = 0;
+                if (exit_kind == HBL_SESS_NRO_EXITED) {
+                    slices_10ms = 20;  /* <= 200 ms waiting for NotifyNroExiting + NotifyNroLoaded */
+                } else if (exit_kind == HBL_SESS_SUSPENDED || exit_kind == HBL_SESS_RETRY) {
+                    slices_10ms = 15;  /* 150 ms fast retry */
+                } else if (exit_kind == HBL_SESS_RES_MISMATCH) {
+                    slices_10ms = 100; /* 1 s */
+                } else if (exit_kind == HBL_SESS_ERR) {
+                    slices_10ms = 500; /* 5 s strictly for 0-frame init failures */
+                }
+                for (int i = 0; i < slices_10ms &&
+                     atomic_load(&g_hbl_running) &&
+                     !atomic_load(&g_session_abort) &&
+                     atomic_load(&g_nro_gen) == start_gen; i++) {
+                    svcSleepThread(10000000ULL);
                 }
             }
         } else {
@@ -1486,6 +1638,7 @@ void s2HblH264NotifyNroLoaded(const volatile Handle* gsv_srv_ptr,
     g_nro_load_tick = armGetSystemTick();
     g_nro_active = true;
     atomic_store(&g_session_abort, false);
+    atomic_fetch_add(&g_nro_gen, 1u);
     mutexUnlock(&g_nro_lock);
 }
 
@@ -1493,6 +1646,7 @@ void s2HblH264NotifyNroExiting(void) {
     if (!g_hbl_thr_started) return;
     mutexLock(&g_nro_lock);
     atomic_store(&g_session_abort, true);
+    atomic_fetch_add(&g_nro_gen, 1u);
     mutexUnlock(&g_nro_lock);
 
     for (int i = 0; i < 1200 && atomic_load(&g_session_in_progress); i++) {
