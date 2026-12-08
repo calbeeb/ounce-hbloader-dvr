@@ -388,6 +388,13 @@ static bool discard_stale_h264(void* tls, Handle enc_svc, u8* out_buf, size_t* e
             return false;
         }
         if (gres != 0u) return false;
+        /* Keep cached SPS/PPS CSD fresh even when discarding stale pre-HOME output */
+        if ((ometa.flags & (1ULL << 4)) != 0ULL &&
+            ometa.actual_bytes > 0u && ometa.actual_bytes <= cur_cap &&
+            ometa.actual_bytes <= sizeof(g_csd_buf)) {
+            memcpy(g_csd_buf, out_buf, (size_t)ometa.actual_bytes);
+            g_csd_len = (size_t)ometa.actual_bytes;
+        }
         if (ometa.remaining_count == 0ULL) return true;
     }
     return true;
@@ -944,6 +951,10 @@ static bool recover_from_suspend_in_place(void* tls, bool gsv1_borrowed, Handle 
         }
         return false;
     }
+    if (g_csd_len == 0u) {
+        *out_stage = "SUSP_NO_CSD";
+        return false;
+    }
     /* 4. Confirm viewer is still connected. */
     u32 active = 0u;
     if (R_FAILED(relay_poll_viewer(&active)) || active == 0u) {
@@ -1137,6 +1148,9 @@ static HblSessionExit stream_hbl_h264_session(void) {
             clean_disconnect = true;
         } else {
             fail_stage = "ACQ_TMEM";
+            if (rc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)) {
+                fast_retry = true;
+            }
         }
         goto cleanup;
     }
@@ -1526,6 +1540,7 @@ cleanup:
         tipc_call_0(gsv1_user, 0x3fb);
     }
     close_tipc(&owned_sync);
+    bool gsv1_dead = (gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user));
     if (!gsv1_borrowed) {
         close_tipc(&gsv1_user);
     } else {
@@ -1538,7 +1553,7 @@ cleanup:
         relay_release_tmem();
     }
 
-    if (!nro_exited && gsv1_borrowed && !is_gsv1_handle_live(true, gsv1_user)) {
+    if (!nro_exited && !clean_disconnect && !res_mismatch && gsv1_dead) {
         nro_exited = true;
         fail_stage = "GSV1_DEAD";
     }
