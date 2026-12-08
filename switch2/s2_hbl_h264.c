@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../gsv3-vi2-poc/source/poc_tipc.h"
+#include "../../stream-module/source/poc_tipc.h"
 
 #define S2_RELAY_CMD_POLL_VIEWER  1u
 #define S2_RELAY_CMD_SUBMIT_H264  2u
@@ -26,7 +26,7 @@
 #define S2_HBL_BITRATE            14000000u
 #define S2_HBL_CSD_HEADROOM       0x1000u            /* 4 KiB CSD prepend headroom before 0x7e out_buf */
 #define S2_HBL_OUT_STAGE_CAP      0x17C000u          /* > 1080p req_out_size (0x17BB00) */
-#define S2_HBL_RELAY_MAX          0x17C000u          /* max packet size relayed to gsv3-vi2-poc */
+#define S2_HBL_RELAY_MAX          0x17C000u          /* max packet size relayed to OunceDVR */
 
 typedef struct {
     u16 flags;
@@ -162,7 +162,7 @@ static Result relay_open_plugin(Service* out) {
     if (R_FAILED(rc)) return rc;
     HenPluginName pname;
     memset(&pname, 0, sizeof(pname));
-    memcpy(pname.name, "gsv3-vi2-poc", 12);
+    memcpy(pname.name, "OunceDVR", 12);
     rc = henOpenPlugin(&hen, &pname, out);
     serviceClose(&hen);
     return rc;
@@ -1386,7 +1386,7 @@ void s2HblH264Start(Service* hen) {
 
     HenPluginName pname;
     memset(&pname, 0, sizeof(pname));
-    memcpy(pname.name, "gsv3-vi2-poc", 12);
+    memcpy(pname.name, "OunceDVR", 12);
     if (R_FAILED(henOpenPlugin(hen, &pname, &g_relay_srv))) {
         close_raw(&g_fs_root_h);
         close_raw(&g_sm_proxy_h);

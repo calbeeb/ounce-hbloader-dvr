@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Hardware NVENC H.264 (0081) + Global vi2 NV12 (0083) Streamer for ounce-hbloader (ALL .nro Homebrew & hbmenu)
-// Relays 1080p60 Hardware H.264 to 003a (:9091) over kaiHEN Plugin IPC ("gsv3-vi2-poc") — zero bsd!
+// Relays 1080p60 Hardware H.264 to 003a (:9091) over kaiHEN Plugin IPC ("OunceDVR") — zero bsd!
 #pragma once
 
 #include <switch.h>
@@ -28,7 +28,7 @@ void s2HblH264NotifyNroLoaded(const volatile Handle* gsv_srv_ptr,
  * pointers synchronously BEFORE clean_main unmaps the NRO image. */
 void s2HblH264NotifyNroExiting(void);
 
-/* Temporarily pauses/resumes gsv3-vi2-poc's usb:ds device in memory (without touching saved INI)
+/* Temporarily pauses/resumes OunceDVR's usb:ds device in memory (without touching saved INI)
  * so standalone MTP .nro tools like ounce-mtp.nro can bind usb:ds automatically. */
 void s2HblH264SetUsbPause(bool pause);
 
