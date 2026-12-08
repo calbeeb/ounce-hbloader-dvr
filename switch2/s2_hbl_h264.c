@@ -110,7 +110,7 @@ static void hbl_write_log(const char* stage, const char* src, Result rc, u32 ipc
     serviceCreate(&sd.s, sd_h);
     char path[FS_MAX_PATH];
     memset(path, 0, sizeof(path));
-    memcpy(path, "/kaihen/s2-hbl-h264.log", 23);
+    memcpy(path, "/OunceDVR/logs/hb-h264.log", 26);
     (void)fsFsCreateFile(&sd, path, 0, 0);
     FsFile f = {0};
     if (R_SUCCEEDED(fsFsOpenFile(&sd, path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
