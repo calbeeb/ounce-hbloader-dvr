@@ -37,13 +37,16 @@ $(OUT)/cycle.o: cycle.c cycle.h | $(OUT)
 $(OUT)/leak_check.o: leak_check.c leak_check.h | $(OUT)
 	$(PREFIX)gcc $(filter-out -std=gnu++20 -fno-exceptions -fno-rtti,$(CXXFLAGS)) -std=gnu11 -c $< -o $@
 
+$(OUT)/s2_hbl_h264.o: s2_hbl_h264.c s2_hbl_h264.h | $(OUT)
+	$(PREFIX)gcc $(filter-out -std=gnu++20 -fno-exceptions -fno-rtti,$(CXXFLAGS)) -std=gnu11 -c $< -o $@
+
 $(OUT)/entry.o: entry.S | $(OUT)
 	$(PREFIX)gcc $(SWITCH2_CPU) -mtp=soft -ffixed-x18 -fPIE -c $< -o $@
 
 # hbloader links libounce without its allocator (-lounce_core) and keeps
 # newlib's malloc on its small inner heap; the NRO gets the rest of the heap.
-$(OUT)/main.elf: $(OUT)/main.o $(OUT)/config.o $(OUT)/cycle.o $(OUT)/leak_check.o $(OUT)/entry.o $(OUT)/switch.specs $(LIBOUNCE_NX)/lib/libounce_core.a
-	$(PREFIX)g++ $(LDFLAGS) $(OUT)/main.o $(OUT)/config.o $(OUT)/cycle.o $(OUT)/leak_check.o $(OUT)/entry.o -L$(LIBOUNCE_NX)/lib -lounce_core -o $@
+$(OUT)/main.elf: $(OUT)/main.o $(OUT)/config.o $(OUT)/cycle.o $(OUT)/leak_check.o $(OUT)/s2_hbl_h264.o $(OUT)/entry.o $(OUT)/switch.specs $(LIBOUNCE_NX)/lib/libounce_core.a
+	$(PREFIX)g++ $(LDFLAGS) $(OUT)/main.o $(OUT)/config.o $(OUT)/cycle.o $(OUT)/leak_check.o $(OUT)/s2_hbl_h264.o $(OUT)/entry.o -L$(LIBOUNCE_NX)/lib -lounce_core -o $@
 
 $(OUT)/main: $(OUT)/main.elf
 	$(DEVKITPRO)/tools/bin/elf2nso $< $@

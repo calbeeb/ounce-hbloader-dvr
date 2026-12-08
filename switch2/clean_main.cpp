@@ -12,6 +12,7 @@ extern "C" {
 #include "cycle.h"
 #include "entry.h"
 #include "leak_check.h"
+#include "s2_hbl_h264.h"
 }
 #include <kaihen.h>
 
@@ -713,6 +714,9 @@ struct NroThreads {
 // several blocks of the memory map: neighbouring pages in different states
 // are separate blocks.
 bool isReadable(u64 address, u64 size) {
+    if (address + size < address) {
+        return false;
+    }
     const u64 end = address + size;
     while (address < end) {
         MemoryInfo info = {};
@@ -827,7 +831,7 @@ NroThreads handleNroThreads() {
                 std::memcpy(&vars, reinterpret_cast<const void*>(slot + ThreadLocalSlotSize - sizeof(vars)),
                             sizeof(vars));
                 if (vars.magic != ThreadVarsMagic || vars.handle == INVALID_HANDLE ||
-                    vars.handle == main_thread) {
+                    vars.handle == main_thread || vars.handle == s2HblH264GetThreadHandle()) {
                     continue;
                 }
                 // Only a handle that still names a thread is acted on.
@@ -868,6 +872,7 @@ NroThreads handleNroThreads() {
 
 Result unloadImage(void* opaque, const HbloaderMappedImage*) {
     auto* platform = static_cast<CleanPlatform*>(opaque);
+    s2HblH264NotifyNroExiting();
 
     // A returned NRO may still own threads. One that has ended but that the
     // NRO never closed is harmless once released: its stack mirror unmapped
@@ -972,7 +977,210 @@ Result prepareConfig(void* opaque, HbloaderConfigInput* out) {
     return 0;
 }
 
-Result enterImage(void*, u64 entry, const HbloaderConfigEntry* entries,
+bool isWritableInModule(u64 addr, u64 mod_base, u64 mod_size) {
+    if (addr < mod_base || (addr & 3u) != 0 || mod_size < 4 || addr > mod_base + mod_size - 4) {
+        return false;
+    }
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    return R_SUCCEEDED(svcQueryMemory(&info, &page_info, addr)) &&
+           (info.perm & Perm_Rw) == Perm_Rw &&
+           info.addr <= addr && info.addr + info.size >= addr + 4;
+}
+
+bool decodeAdrp(u64 pc, u32 insn, u32* out_rd, u64* out_page) {
+    if ((insn & 0x9F000000u) != 0x90000000u) {
+        return false;
+    }
+    int64_t imm21 = static_cast<int64_t>(((insn >> 29) & 3u) | (((insn >> 5) & 0x7FFFFu) << 2));
+    if (imm21 & (1LL << 20)) {
+        imm21 |= ~((1LL << 21) - 1);
+    }
+    *out_rd = insn & 0x1Fu;
+    *out_page = (pc & ~UINT64_C(0xFFF)) + static_cast<u64>(imm21 << 12);
+    return true;
+}
+
+void resolveNroGsvHandles(const volatile Handle** out_srv,
+                          const volatile Handle** out_sync,
+                          const char** out_src) {
+    *out_srv = nullptr;
+    *out_sync = nullptr;
+    *out_src = "GSVT_11";
+
+    // 1. Dynamic Switch 2 NROs (libounce.so): resolve gsvGetServiceSession / gsvOpenSync via DynlinkModule.
+    for (u32 i = 0; i < g_images.count; i++) {
+        const u64 mod_base = g_images.loaded[i].base;
+        const u64 mod_size = g_images.loaded[i].size;
+        const Elf64_Sym* sym = dynlinkModuleFindSymbol(&g_images.parsed[i], "gsvGetServiceSession");
+        if (sym != nullptr && sym->st_shndx != 0 && sym->st_value != 0 && sym->st_value < mod_size) {
+            const u64 fn_addr = mod_base + sym->st_value;
+            if (isReadable(fn_addr, 12)) {
+                u32 insns[3] = {};
+                std::memcpy(insns, reinterpret_cast<const void*>(fn_addr), sizeof(insns));
+                u32 rd = 0;
+                u64 page = 0;
+                if (decodeAdrp(fn_addr, insns[0], &rd, &page) &&
+                    (insns[1] & 0xFFC00000u) == 0x91000000u &&
+                    ((insns[1] >> 5) & 0x1Fu) == rd) {
+                    const u64 srv_addr = page + ((insns[1] >> 10) & 0xFFFu);
+                    if (isWritableInModule(srv_addr, mod_base, mod_size)) {
+                        *out_srv = reinterpret_cast<const volatile Handle*>(srv_addr);
+                        *out_src = "DYNSYM";
+
+                        const Elf64_Sym* sync_sym = dynlinkModuleFindSymbol(&g_images.parsed[i], "gsvOpenSync");
+                        if (sync_sym != nullptr && sync_sym->st_shndx != 0 && sync_sym->st_value != 0 &&
+                            sync_sym->st_value < mod_size) {
+                            const u64 sync_fn = mod_base + sync_sym->st_value;
+                            if (isReadable(sync_fn, 48)) {
+                                u32 si[12] = {};
+                                std::memcpy(si, reinterpret_cast<const void*>(sync_fn), sizeof(si));
+                                for (u32 k = 0; k < 11 && *out_sync == nullptr; k++) {
+                                    u32 srd = 0;
+                                    u64 spage = 0;
+                                    if (!decodeAdrp(sync_fn + k * 4ULL, si[k], &srd, &spage)) {
+                                        continue;
+                                    }
+                                    for (u32 j = k + 1; j < 12 && j <= k + 4; j++) {
+                                        if ((si[j] & 0xFFC00000u) == 0x91000000u &&
+                                            ((si[j] >> 5) & 0x1Fu) == srd) {
+                                            const u64 sync_h_addr = spage + ((si[j] >> 10) & 0xFFFu) + 4ULL;
+                                            if (isWritableInModule(sync_h_addr, mod_base, mod_size)) {
+                                                *out_sync = reinterpret_cast<const volatile Handle*>(sync_h_addr);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Static Switch 2 NROs (libounce_core.a / libounce.a): scan mapped RX pages of image 0.
+    if (g_images.count == 0 || g_images.loaded[0].base == 0 || g_images.loaded[0].size < 0x1000) {
+        return;
+    }
+    const u64 mod_base = g_images.loaded[0].base;
+    const u64 mod_size = g_images.loaded[0].size;
+    const u64 mod_end = mod_base + mod_size;
+
+    u64 addr = mod_base;
+    while (addr < mod_end && (*out_srv == nullptr || *out_sync == nullptr)) {
+        MemoryInfo info = {};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, addr)) || info.addr + info.size <= addr) {
+            break;
+        }
+        const u64 blk_end = (info.addr + info.size < mod_end) ? (info.addr + info.size) : mod_end;
+        if ((info.perm & Perm_Rx) == Perm_Rx && blk_end > addr + 8) {
+            const auto* insns = reinterpret_cast<const u32*>(addr);
+            const size_t count = static_cast<size_t>((blk_end - addr) / 4);
+            for (size_t k = 0; k + 2 < count; k++) {
+                // Match gsvInitialize's 0x280f3 retry check: sub w*, w*, #0x28, lsl #12; subs w*, w*, #0xf3
+                if (*out_srv == nullptr &&
+                    (insns[k] & 0xFFFFFC00u) == 0x5140A000u &&
+                    (insns[k + 1] & 0xFFFFFC00u) == 0x7103CC00u) {
+                    const size_t j_end = (k + 24 < count) ? (k + 24) : count;
+                    for (size_t j = k + 2; j < j_end && *out_srv == nullptr; j++) {
+                        u32 rd = 0;
+                        u64 page = 0;
+                        if (!decodeAdrp(addr + j * 4ULL, insns[j], &rd, &page)) {
+                            continue;
+                        }
+                        const size_t m_end = (j + 7 < count) ? (j + 7) : count;
+                        for (size_t m = j + 1; m < m_end; m++) {
+                            if ((insns[m] & 0xFFC00000u) == 0xB9000000u &&
+                                ((insns[m] >> 5) & 0x1Fu) == rd) {
+                                const u64 srv_addr = page + (((insns[m] >> 10) & 0xFFFu) * 4ULL);
+                                if (isWritableInModule(srv_addr, mod_base, mod_size)) {
+                                    *out_srv = reinterpret_cast<const volatile Handle*>(srv_addr);
+                                    *out_src = "BSS_SCAN";
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Match gsvOpenSync: mov x0, #0xd9 followed within 32 insns by mov x0, #0xda
+                if (*out_sync == nullptr && insns[k] == 0xD2801B20u) {
+                    bool has_da = false;
+                    const size_t d_end = (k + 32 < count) ? (k + 32) : count;
+                    for (size_t d = k + 1; d < d_end; d++) {
+                        if (insns[d] == 0xD2801B40u) {
+                            has_da = true;
+                            break;
+                        }
+                    }
+                    if (has_da && k >= 4) {
+                        const size_t s_start = (k > 32) ? (k - 32) : 0;
+                        for (size_t s = k; s-- > s_start && *out_sync == nullptr;) {
+                            // Stop at function prologue stp x29, x30, [sp, #-N]! or a prior function's RET
+                            // (note: insns[k - 1] in libounce's gsvOpenSync is its own fast-path RET).
+                            if ((insns[s] & 0xFFE07FFFu) == 0xA9A07BFDu) {
+                                break;
+                            }
+                            if (s < k - 1 && insns[s] == 0xD65F03C0u) {
+                                break;
+                            }
+                            u32 srd = 0;
+                            u64 spage = 0;
+                            if (!decodeAdrp(addr + s * 4ULL, insns[s], &srd, &spage)) {
+                                continue;
+                            }
+                            const size_t a_end = (s + 5 < k) ? (s + 5) : k;
+                            for (size_t a = s + 1; a < a_end; a++) {
+                                if ((insns[a] & 0xFFC00000u) == 0x91000000u &&
+                                    ((insns[a] >> 5) & 0x1Fu) == srd) {
+                                    const u64 sync_h_addr = spage + ((insns[a] >> 10) & 0xFFFu) + 4ULL;
+                                    if (isWritableInModule(sync_h_addr, mod_base, mod_size)) {
+                                        *out_sync = reinterpret_cast<const volatile Handle*>(sync_h_addr);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        addr = blk_end;
+    }
+}
+
+bool containsCaseInsensitive(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    for (const char* p = haystack; *p; p++) {
+        size_t i = 0;
+        while (needle[i] && p[i]) {
+            char a = (p[i] >= 'A' && p[i] <= 'Z') ? static_cast<char>(p[i] + 32) : p[i];
+            char b = (needle[i] >= 'A' && needle[i] <= 'Z') ? static_cast<char>(needle[i] + 32) : needle[i];
+            if (a != b) break;
+            i++;
+        }
+        if (needle[i] == '\0') return true;
+    }
+    return false;
+}
+
+bool isMtpNroPath(const char* path) {
+    if (!path || !path[0]) return false;
+    const char* base = std::strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    static constexpr const char* kUsbTools[] = {
+        "mtp", "sphaira", "haze", "dbi", "tinfoil", "awoo",
+    };
+    for (const char* tool : kUsbTools) {
+        if (containsCaseInsensitive(base, tool)) return true;
+    }
+    return false;
+}
+
+Result enterImage(void* ctx, u64 entry, const HbloaderConfigEntry* entries,
                   u64 return_handle, u32* out_result) {
     // Each NRO opens its own SM session. The loader has acquired everything
     // needed for the full cycle, so release its session before the first entry.
@@ -980,11 +1188,28 @@ Result enterImage(void*, u64 entry, const HbloaderConfigEntry* entries,
         smExit();
         g_sm_open = false;
     }
+    const CleanPlatform* platform = static_cast<const CleanPlatform*>(ctx);
+    const bool pause_usb = (platform != nullptr && isMtpNroPath(platform->loaded_path));
+    if (pause_usb) {
+        s2HblH264SetUsbPause(true);
+    }
+
+    const volatile Handle* gsv_srv_ptr = nullptr;
+    const volatile Handle* gsv_sync_ptr = nullptr;
+    const char* gsv_src = "GSVT_11";
+    resolveNroGsvHandles(&gsv_srv_ptr, &gsv_sync_ptr, &gsv_src);
+    s2HblH264NotifyNroLoaded(gsv_srv_ptr, gsv_sync_ptr, gsv_src);
+
     u8* const tls = static_cast<u8*>(armGetTls());
     std::memcpy(g_saved_tls, tls + SavedTlsOffset, SavedTlsSize);
     *out_result = hbloaderSwitch2Enter(entries, return_handle, entry,
                                        g_nro_stack + sizeof(g_nro_stack));
     std::memcpy(tls + SavedTlsOffset, g_saved_tls, SavedTlsSize);
+
+    s2HblH264NotifyNroExiting();
+    if (pause_usb) {
+        s2HblH264SetUsbPause(false);
+    }
     return 0;
 }
 
@@ -1094,7 +1319,9 @@ int main() {
         HenStatus status = {};
         rc = henGetStatus(&hen, &status);
         if (R_SUCCEEDED(rc)) {
+            s2HblH264Start(&hen);
             rc = runMenu(&hen);
+            s2HblH264Stop();
         }
         serviceClose(&hen);
     }
