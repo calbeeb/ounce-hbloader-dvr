@@ -162,7 +162,7 @@ static Result relay_open_plugin(Service* out) {
     if (R_FAILED(rc)) return rc;
     HenPluginName pname;
     memset(&pname, 0, sizeof(pname));
-    memcpy(pname.name, "OunceDVR", 12);
+    memcpy(pname.name, "OunceDVR", 8);
     rc = henOpenPlugin(&hen, &pname, out);
     serviceClose(&hen);
     return rc;
@@ -1386,7 +1386,7 @@ void s2HblH264Start(Service* hen) {
 
     HenPluginName pname;
     memset(&pname, 0, sizeof(pname));
-    memcpy(pname.name, "OunceDVR", 12);
+    memcpy(pname.name, "OunceDVR", 8);
     if (R_FAILED(henOpenPlugin(hen, &pname, &g_relay_srv))) {
         close_raw(&g_fs_root_h);
         close_raw(&g_sm_proxy_h);
